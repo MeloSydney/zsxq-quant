@@ -18,7 +18,7 @@ OUTPUT_DIR = Path("/Users/melo/doc-Dgf/zsxq_md")
 CST = timezone(timedelta(hours=8))
 # 重点关注作者：其发言、回答与评论在输出中单独标记
 FOCUS_OWNER = "三线文案大锅饭"
-COMMENT_SLEEP = 2  # 每帖评论请求间隔（秒），避免触发限流
+COMMENT_SLEEP = 0.5  # 每帖评论请求间隔（秒）；fetch_comments 内分页已有独立 sleep，此值仅为帖间安全间隔
 
 # Vision OCR 工具路径
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -175,7 +175,7 @@ def fetch_topics(token: str, start_date: str, end_date: str) -> list[dict]:
             break
 
         import time
-        time.sleep(2)
+        time.sleep(1)
 
     return all_topics
 
@@ -393,6 +393,10 @@ def fetch_comments(token: str, topic_id: str) -> list[dict]:
                     data = json.loads(resp.read().decode("utf-8"))
                 if data.get("succeeded"):
                     break
+                if "1059" in str(data.get("error_code", "")):
+                    print(f"  评论接口限流(topic {topic_id})，等待 10 秒后重试 ({retry+1}/3)...", file=sys.stderr)
+                    import time; time.sleep(10)
+                    continue
                 print(f"  评论接口失败(topic {topic_id}): {data.get('error')}，重试 ({retry+1}/3)...", file=sys.stderr)
                 import time; time.sleep(5)
             except Exception as e:
