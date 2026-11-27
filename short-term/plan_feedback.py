@@ -132,7 +132,7 @@ CALENDAR_CACHE = Path(__file__).resolve().parent / "trade_cal_cache.json"
 
 # Increment only when the evaluation policy changes. Historical prediction scoring
 # versions remain frozen; rescore explicitly selects this policy, never a date.
-CURRENT_EVALUATION_VERSION = 4
+CURRENT_EVALUATION_VERSION = 6
 
 
 def _load_calendar_cache() -> dict[str, str]:
@@ -243,6 +243,9 @@ def save_new(path: Path, payload: dict) -> None:
         for code, item in payload["decisions"].items():
             lines.extend([f"### {code} — {item['action']}",
                           f"收盘基准：{item['baseline']['close']}；判断依据：{json.dumps(item['evidence'], ensure_ascii=False)}", ""])
+            if item.get("decision_basis"):
+                basis = item["decision_basis"]
+                lines.append(f"决策依据评分（点时冻结）：{basis['score']:+d}；{basis['rationale']}")
     else:
         provenance = payload.get("provenance", "frozen")
         heading = ("# 盘中留档回顾评分（非冻结预测反馈）" if provenance == "intraday_archived_unfrozen"
@@ -260,7 +263,11 @@ def save_new(path: Path, payload: dict) -> None:
                      else "baseline_to_second_target_return_percent" if provenance == "late_preopen_snapshot" else "two_session_return_percent")
             rating = "弃权" if item.get("signed_score") is None else f"{item['signed_score']:+d}"
             lines.extend([f"### {code} — {item['action']}",
-                          f"{label}：{item[field]:+.4f}%；评分：{rating}", ""])
+                          f"{label}：{item[field]:+.4f}%；{'事后机会成本评分' if payload.get('evaluation_version') == 6 else '评分'}：{rating}", ""])
+            if payload.get("evaluation_version") == 6:
+                basis = item.get("decision_basis")
+                lines.append(f"决策依据评分（预测时冻结）：{basis['score']:+d}；{basis['rationale']}" if basis else
+                             "决策依据评分：不可用（历史预测未冻结此维度，不事后补评）")
             refs = item.get("post_attribution", [])
             if refs:
                 for ref in refs:
@@ -297,9 +304,9 @@ def save_new(path: Path, payload: dict) -> None:
             lines.append("同一大盘信号用于多只持仓是相关样本，不计作多次独立验证；旧档无冻结市场背景时不读取后来的 HTML 回填。")
             lines.append("")
         mean = payload['aggregate']['signed_score_mean']
-        lines.extend([f"平均评分：{mean:+.4f}" if mean is not None else "平均评分：无可评分决策", ""])
+        lines.extend([f"{'事后机会成本' if payload.get('evaluation_version') == 6 else '平均'}评分：{mean:+.4f}" if mean is not None else "平均评分：无可评分决策", ""])
         version = payload.get("evaluation_version", payload["scoring_version"])
-        if version in (3, 4):
+        if version in (3, 4, 5, 6):
             aggregate = payload["aggregate"]
             direction, hold = aggregate["direction"], aggregate["hold"]
             lines.append(f"决策效用评分（非实际盈亏或横盘预测）：总计 {aggregate['count']} 项，均分 {mean:+.4f}；方向 {direction['count']} 项，均分 {direction['signed_score_mean']:+.4f}" if direction['count'] else f"决策效用评分（非实际盈亏或横盘预测）：总计 {aggregate['count']} 项，均分 {mean:+.4f}；方向 0 项，均分不可用")
@@ -309,8 +316,13 @@ def save_new(path: Path, payload: dict) -> None:
                 if item["action"] == "hold":
                     lines.append(f"{code}：{item['outcome_label']} — {item['feedback']}")
             lines.append("")
-        if version in (2, 3, 4):
-            if version in (3, 4):
+        if version == 6:
+            basis = payload["aggregate"]["decision_basis"]
+            lines.append(f"点时决策依据评分：{basis['count']} 项，均分 {basis['mean']:+.4f}；与上述事后机会成本均分独立，不相加" if basis["count"] else
+                         "点时决策依据评分：不可用（历史预测未冻结，不事后补评）")
+            lines.append("")
+        if version in (2, 3, 4, 5, 6):
+            if version in (3, 4, 5, 6):
                 coverage = aggregate["coverage"]
                 lines.append(f"评分覆盖：{coverage['scored']}/{coverage['total']}；弃权：{coverage['abstained']}；方向判断：{direction['count']}；维持仓位：{hold['count']}")
             else:
@@ -352,10 +364,11 @@ def score(action: str, return_percent: float, band: float = NEUTRAL_BAND_PERCENT
     return direction * (1 if magnitude <= 2 * band else 2)
 
 def hold_decision_score(return_percent: float, band: float = NEUTRAL_BAND_PERCENT,
-                        version: int = 3) -> int:
-    """Symmetric opportunity-cost proxy; v3 remains immutable for old settlements."""
+                        version: int = CURRENT_EVALUATION_VERSION) -> int:
+    """Symmetric opportunity-cost proxy; preserve each frozen policy's boundary."""
     magnitude = abs(return_percent)
-    severe = 4 * band if version == 3 else 8 * band if version == 4 else None
+    severe = (4 * band if version == 3 else 8 * band if version == 4 else
+              10 * band if version in (5, 6) else None)
     if severe is None:
         raise ValueError(f"Unsupported hold scoring version: {version}")
     return 1 if magnitude <= band else 0 if magnitude <= 2 * band else -1 if magnitude <= severe else -2
@@ -406,6 +419,12 @@ def freeze(duoyu: Path, dgf: Path, decisions: Path, hold: Path,
             raise ValueError(f"{code}: action and nonempty evidence required")
         if item.get("hold_intent") not in (None, "sideways") or ("hold_intent" in item and item["action"] != "hold"):
             raise ValueError(f"{code}: hold_intent must be sideways on a hold decision")
+        basis = item.get("decision_basis")
+        if (CURRENT_EVALUATION_VERSION == 6 and
+                (not isinstance(basis, dict) or set(basis) != {"score", "rationale"}
+                 or type(basis["score"]) is not int or basis["score"] not in (-2, -1, 0, 1, 2)
+                 or not isinstance(basis["rationale"], str) or not basis["rationale"].strip())):
+            raise ValueError(f"{code}: decision_basis requires an integer -2..2 score and nonempty point-in-time rationale")
         cited_ids = set(re.findall(r"\b\d{17,20}\b", item["evidence"]))
         tracked_ids = {ref.get("post_id") for ref in item.get("post_refs", []) if isinstance(ref, dict)}
         if cited_ids - tracked_ids:
@@ -477,13 +496,15 @@ def freeze(duoyu: Path, dgf: Path, decisions: Path, hold: Path,
         "market_context": market_context(source_map, source_cutoff, late),
         "target_horizon": "next_two_observed_trading_sessions",
         "scoring": {"version": CURRENT_EVALUATION_VERSION, "neutral_band_percent": NEUTRAL_BAND_PERCENT,
-                    "formula": "add/reduce: 0 within 0.5%, signed 1 up to 1%, signed 2 beyond; hold decision utility vs incremental exposure: +1 within 0.5%, 0 up to 1%, -1 up to 4%, -2 beyond; all holds scored regardless of hold_intent"},
+                    "formula": ("decision basis scored at freeze from point-in-time evidence; ex-post opportunity cost: add/reduce directional 0 within 0.5%, signed 1 up to 1%, signed 2 beyond; hold +1 within 0.5%, 0 up to 1%, -1 up to 5%, -2 beyond" if CURRENT_EVALUATION_VERSION == 6 else "add/reduce: 0 within 0.5%, signed 1 up to 1%, signed 2 beyond; hold decision utility vs incremental exposure: +1 within 0.5%, 0 up to 1%, -1 up to 5%, -2 beyond; all holds scored regardless of hold_intent")},
         "baseline_session": prior.isoformat(), "turnover": baseline_turnover,
         "turnover_context": {"preceding_session": preceding.isoformat() if preceding else None,
                              "preceding_turnover": preceding_turnover, "change_percent": turnover_change},
         "turnover_captured_at": now.isoformat(),
         "board_snapshot": board_data,
         "decisions": {code: {"action": picks[code]["action"], "evidence": picks[code]["evidence"].strip(),
+                              **({"decision_basis": {"score": picks[code]["decision_basis"]["score"],
+                                                     "rationale": picks[code]["decision_basis"]["rationale"].strip()}} if CURRENT_EVALUATION_VERSION == 6 else {}),
                               **({"hold_intent": "sideways"} if picks[code].get("hold_intent") == "sideways" else {}),
                               "post_refs": post_refs[code],
                               "board_evidence": citations.get(code, []), "baseline": baselines[code]} for code in codes},
@@ -498,8 +519,8 @@ def freeze(duoyu: Path, dgf: Path, decisions: Path, hold: Path,
 def feedback_path(forecast: Path, now: datetime) -> Path:
     return forecast.with_name(now.strftime("%m%d_%Y-%m-%d_") + forecast.stem + "_feedback.md")
 
-def rescore_path(forecast: Path, now: datetime, version: int = CURRENT_EVALUATION_VERSION) -> Path:
-    return forecast.with_name(now.strftime("%m%d_%Y-%m-%d_") + forecast.stem + f"_score-v{version}_feedback.md")
+def rescore_path(forecast: Path, now: datetime, version: int | None = None) -> Path:
+    return forecast.with_name(now.strftime("%m%d_%Y-%m-%d_") + forecast.stem + f"_score-v{version if version is not None else CURRENT_EVALUATION_VERSION}_feedback.md")
 
 
 def rescore(forecast: Path, output: Path, now: datetime | None = None) -> dict:
@@ -556,8 +577,8 @@ def _evaluate(forecast: Path, output: Path, now: datetime,
     scoring_version = evaluation_version if rescoring else source_version
     # Dispatch by explicit policy version; future revisions add a branch here and
     # in the scoring/aggregate sections, without rewriting past evaluations.
-    if (horizon != expected_horizon or source_version not in (1, 2, 3, 4) or scoring_version not in (1, 2, 3, 4)
-            or (source_version in (2, 3, 4) and (frozen.get("schema_version") != 2 or provenance == "intraday_archived_unfrozen"))):
+    if (horizon != expected_horizon or source_version not in (1, 2, 3, 4, 5, 6) or scoring_version not in (1, 2, 3, 4, 5, 6)
+            or (source_version in (2, 3, 4, 5, 6) and (frozen.get("schema_version") != 2 or provenance == "intraday_archived_unfrozen"))):
         raise ValueError("Unsupported prediction target horizon or scoring version")
     cutoff = datetime.fromisoformat(frozen["cutoff"])
     if cutoff.tzinfo is None or cutoff >= now:
@@ -595,9 +616,16 @@ def _evaluate(forecast: Path, output: Path, now: datetime,
         change = (ending / baseline - 1) * 100
         rating = (None if scoring_version == 2 and pick["action"] == "hold" and pick.get("hold_intent") != "sideways"
                   else hold_decision_score(change, frozen["scoring"]["neutral_band_percent"], scoring_version)
-                  if scoring_version in (3, 4) and pick["action"] == "hold"
+                  if scoring_version in (3, 4, 5, 6) and pick["action"] == "hold"
                   else score(pick["action"], change, frozen["scoring"]["neutral_band_percent"]))
         band = frozen["scoring"]["neutral_band_percent"]
+        basis = pick.get("decision_basis") if source_version == 6 else None
+        if basis is not None and (not isinstance(basis, dict) or set(basis) != {"score", "rationale"}
+                                  or type(basis["score"]) is not int or basis["score"] not in (-2, -1, 0, 1, 2)
+                                  or not isinstance(basis["rationale"], str) or not basis["rationale"].strip()):
+            raise ValueError(f"{code}: invalid frozen decision basis")
+        if source_version == 6 and basis is None:
+            raise ValueError(f"{code}: missing frozen decision basis")
         refs = pick.get("post_refs")
         attribution = []
         status = "available" if refs is not None else "legacy_unavailable"
@@ -626,7 +654,9 @@ def _evaluate(forecast: Path, output: Path, now: datetime,
                           "two_session_return_percent"): round(change, 4),
                          "signed_score": rating, "post_attribution": attribution,
                          "attribution_status": status}
-        if scoring_version in (3, 4) and pick["action"] == "hold":
+        if scoring_version == 6:
+            results[code]["decision_basis"] = basis
+        if scoring_version in (3, 4, 5, 6) and pick["action"] == "hold":
             band = frozen["scoring"]["neutral_band_percent"]
             label = ("no_change_reasonable" if abs(change) <= band else
                      "missed_add" if change > 0 else "missed_reduce")
@@ -647,7 +677,7 @@ def _evaluate(forecast: Path, output: Path, now: datetime,
         if prior_sessions >= len(target_days):
             raise ValueError(f"Prediction already settled with {prior_sessions} target sessions (≥ {len(target_days)} now available)")
         prior_path.unlink()  # Replace partial settlement with more complete one
-    if scoring_version in (2, 3, 4):
+    if scoring_version in (2, 3, 4, 5, 6):
         scored = [row["signed_score"] for row in results.values() if row["signed_score"] is not None]
         groups = {}
         for code, pick in frozen["decisions"].items():
@@ -667,7 +697,7 @@ def _evaluate(forecast: Path, output: Path, now: datetime,
                                      "abstained": sum(row["scoring_status"] == "abstained" and row["scoring_category"] == "sideways" for row in results.values())}}
         else:
             coverage = {"total": len(results), "scored": len(results), "abstained": 0}
-    if scoring_version in (3, 4):
+    if scoring_version in (3, 4, 5, 6):
         direction_scores = [row["signed_score"] for row in results.values() if row["action"] != "hold"]
         hold_scores = [row["signed_score"] for row in results.values() if row["action"] == "hold"]
         aggregate_v3 = {"count": len(scored), "signed_score_sum": sum(scored),
@@ -679,6 +709,10 @@ def _evaluate(forecast: Path, output: Path, now: datetime,
                                  "signed_score_mean": round(sum(hold_scores) / len(hold_scores), 4) if hold_scores else None,
                                  "outcome_counts": {label: sum(row.get("outcome_label") == label for row in results.values())
                                                     for label in ("no_change_reasonable", "missed_add", "missed_reduce")}}}
+        if scoring_version == 6:
+            basis_scores = [row["decision_basis"]["score"] for row in results.values() if row["decision_basis"] is not None]
+            aggregate_v3["decision_basis"] = {"count": len(basis_scores),
+                                               "mean": round(sum(basis_scores) / len(basis_scores), 4) if basis_scores else None}
     payload = {"record_type": "feedback", "schema_version": 2, "reviewed_at": now.isoformat(),
                "forecast_path": str(forecast.resolve()),
                "forecast_sha256": forecast_sha,
@@ -693,15 +727,16 @@ def _evaluate(forecast: Path, output: Path, now: datetime,
                                  "includes_issue_session" if provenance == "late_preopen_snapshot" else
                                  "partial_one_of_two_sessions" if len(target_days) < 2 else
                                  "two_observed_target_sessions"),
-               "score_formula": ("band=0.5%: add/reduce directional; hold decision utility: +1 within band, 0 up to 1%, -1 up to 4%, -2 beyond; all holds scored; not realized P&L" if scoring_version == 4 else "band=0.5%: add/reduce directional; hold decision utility vs incremental exposure change: +1 within band, 0 up to 1%, -1 up to 2%, -2 beyond; all holds scored; not realized P&L or sideways forecast" if scoring_version == 3 else "band=0.5%: add/reduce directional; hold abstains unless hold_intent=sideways, then use legacy hold bands" if scoring_version == 2 else "band=0.5%: add/reduce 0 within band, +/-1 up to 1%, +/-2 beyond; hold +2 within band, +1 up to 1%, -1 up to 2%, -2 beyond"),
+               "score_formula": ("decision basis frozen before prices; ex-post opportunity cost: hold +1 within 0.5%, 0 up to 1%, -1 up to 5%, -2 beyond; add/reduce directional" if scoring_version == 6 else
+                               "band=0.5%: add/reduce directional; hold decision utility: +1 within band, 0 up to 1%, -1 up to 5%, -2 beyond; all holds scored; not realized P&L" if scoring_version == 5 else "band=0.5%: add/reduce directional; hold decision utility: +1 within band, 0 up to 1%, -1 up to 4%, -2 beyond; all holds scored; not realized P&L" if scoring_version == 4 else "band=0.5%: add/reduce directional; hold decision utility vs incremental exposure change: +1 within band, 0 up to 1%, -1 up to 2%, -2 beyond; all holds scored; not realized P&L or sideways forecast" if scoring_version == 3 else "band=0.5%: add/reduce directional; hold abstains unless hold_intent=sideways, then use legacy hold bands" if scoring_version == 2 else "band=0.5%: add/reduce 0 within band, +/-1 up to 1%, +/-2 beyond; hold +2 within band, +1 up to 1%, -1 up to 2%, -2 beyond"),
                "individual": results,
                "aggregate": ({"count": len(results), "signed_score_sum": sum(scored),
                               "signed_score_mean": round(sum(scored) / len(scored), 4) if scored else None,
                               "coverage": coverage, "correlated_board_scopes": correlated} if scoring_version == 2 else
-                             aggregate_v3 if scoring_version in (3, 4) else
+                             aggregate_v3 if scoring_version in (3, 4, 5, 6) else
                              {"count": len(results), "signed_score_sum": sum(row["signed_score"] for row in results.values()),
                               "signed_score_mean": round(sum(row["signed_score"] for row in results.values()) / len(results), 4)})}
-    if scoring_version in (2, 3, 4):
+    if scoring_version in (2, 3, 4, 5, 6):
         payload["target_turnover"] = turnover
         payload["baseline_turnover"] = frozen.get("turnover")
         payload["turnover_context"] = frozen.get("turnover_context")

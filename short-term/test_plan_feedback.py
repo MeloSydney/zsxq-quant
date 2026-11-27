@@ -16,6 +16,11 @@ import code_info
 import plan_feedback as plan
 
 TZ = ZoneInfo("Asia/Shanghai")
+@pytest.fixture(autouse=True)
+def historical_freeze_policy(monkeypatch):
+    # Existing fixtures exercise their original v5 contract; v6 tests opt in explicitly.
+    monkeypatch.setattr(plan, "CURRENT_EVALUATION_VERSION", 5)
+
 
 
 def at(day: int, hour: int = 9, minute: int = 0) -> datetime:
@@ -361,7 +366,7 @@ def test_v2_hold_abstention_sideways_coverage_and_board_correlation():
                 decisions_data[code].pop("board_evidence")
             decisions.write_text(json.dumps(decisions_data))
             frozen = plan.freeze(duoyu, dgf, decisions, hold, forecast, at(16))
-        assert frozen["scoring"]["version"] == 4
+        assert frozen["scoring"]["version"] == 5
         assert frozen["turnover_captured_at"] == at(16).isoformat()
         assert "hold_intent" not in frozen["decisions"]["000001"]
         assert frozen["decisions"]["000002"]["hold_intent"] == "sideways"
@@ -548,7 +553,7 @@ def test_preopen_calendar_and_pending_feedback():
 
 
 def test_v3_hold_decision_utility_thresholds_and_legacy_score():
-    assert [plan.hold_decision_score(change) for change in
+    assert [plan.hold_decision_score(change, version=3) for change in
             (-2.01, -2, -1.01, -1, -0.51, -0.5, 0, 0.5, 0.51, 1, 1.01, 2, 2.01)] == [
                 -2, -1, -1, 0, 0, 1, 1, 1, 0, 0, -1, -1, -2]
     assert plan.score("hold", 0) == 2
@@ -633,8 +638,8 @@ def test_v4_hold_threshold_is_symmetric_and_preserves_v3_feedback():
             old_path = plan.feedback_path(forecast, at_review)
             old = plan.review(forecast, old_path, at_review)
             old_bytes = old_path.read_bytes()
-            new_path = plan.rescore_path(forecast, at_review)
-            new = plan.rescore(forecast, new_path, at_review)
+            new_path = plan.rescore_path(forecast, at_review, version=4)
+            new = plan._evaluate(forecast, new_path, at_review, 4, rescoring=True)
         assert old["evaluation_version"] == 3
         assert [old["individual"][code]["signed_score"] for code in closes] == [-2, -2]
         assert new["source_scoring_version"] == 3 and new["evaluation_version"] == 4
@@ -644,7 +649,7 @@ def test_v4_hold_threshold_is_symmetric_and_preserves_v3_feedback():
         assert old_path.read_bytes() == old_bytes
 
 
-def test_new_v4_freeze_settlement_scores_hold_without_sideways_intent():
+def test_new_v5_freeze_settlement_scores_hold_without_sideways_intent():
     with TemporaryDirectory() as directory:
         root = Path(directory)
         duoyu, dgf, decisions, hold = setup_inputs(root)
@@ -654,14 +659,90 @@ def test_new_v4_freeze_settlement_scores_hold_without_sideways_intent():
                    date(2026, 11, 17): (103., 0.)}
         with patch.object(plan, "next_session", return_value=date(2026, 11, 16)), patch.object(plan, "prices", return_value=history), patch.object(plan, "turnover_snapshot", return_value={"status": "unavailable"}):
             frozen = plan.freeze(duoyu, dgf, decisions, hold, forecast, at(16))
-        assert frozen["scoring"]["version"] == 4
+        assert frozen["scoring"]["version"] == 5
         with patch.object(plan, "prices", return_value=history), patch.object(plan, "TURNOVER_MODULE", root / "missing-module"):
             reviewed = plan.review(forecast, plan.feedback_path(forecast, at(17, 15, 5)), at(17, 15, 5))
-        assert reviewed["source_scoring_version"] == reviewed["evaluation_version"] == 4
+        assert reviewed["source_scoring_version"] == reviewed["evaluation_version"] == 5
         assert reviewed["aggregate"]["coverage"] == {"total": 1, "scored": 1, "abstained": 0}
         assert reviewed["aggregate"]["direction"]["signed_score_mean"] is None
         assert reviewed["aggregate"]["hold"]["signed_score_mean"] == -1
         assert reviewed["individual"]["159583"]["outcome_label"] == "missed_add"
+
+def test_v5_hold_boundary_and_full_rescore_preserve_prior_feedback():
+    assert [plan.hold_decision_score(change, version=5) for change in
+            (-5.01, -5, -4.2403, -1, -0.5, 0, 0.5, 1, 4.2403, 5, 5.01)] == [
+                -2, -1, -1, 0, 1, 1, 1, 0, -1, -1, -2]
+    assert plan.hold_decision_score(4.2403) == -1  # unversioned calls use the newest policy
+    assert plan.hold_decision_score(4.2403, version=4) == -2
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        forecast = root / "1119_2026-11-19_0628_prediction.md"
+        frozen = {"record_type": "prediction", "schema_version": 2,
+                  "provenance": "frozen", "frozen_at": at(19, 6, 28).isoformat(),
+                  "cutoff": at(19, 6, 28).isoformat(), "source_html": {},
+                  "baseline_session": "2026-11-18", "first_target_session": "2026-11-19",
+                  "target_horizon": "next_two_observed_trading_sessions",
+                  "scoring": {"version": 4, "neutral_band_percent": 0.5},
+                  "decisions": {"603986": {"action": "hold", "evidence": "wait", "baseline": {"close": 100.}},
+                                "300308": {"action": "hold", "evidence": "wait", "baseline": {"close": 100.}}}}
+        forecast.write_text("# Forecast\n\n" + plan.RECORD_START + json.dumps(frozen) + plan.RECORD_END)
+        original = forecast.read_bytes()
+        def historical_prices(code, _start, _end):
+            close = 104.2403 if code == "603986" else 94.9
+            return {date(2026, 11, 18): (100., 0.), date(2026, 11, 19): (101., 0.),
+                    date(2026, 11, 20): (close, 0.)}
+        at_review = at(20, 15, 5)
+        with patch.object(plan, "prices", side_effect=historical_prices), patch.object(plan, "TURNOVER_MODULE", root / "missing-module"):
+            old_path = plan.feedback_path(forecast, at_review)
+            old = plan.review(forecast, old_path, at_review)
+            old_bytes = old_path.read_bytes()
+            new_path = plan.rescore_path(forecast, at_review)
+            new = plan.rescore(forecast, new_path, at_review)
+        assert old["target_sessions"] == new["target_sessions"] == ["2026-11-19", "2026-11-20"]
+        assert [old["individual"][code]["signed_score"] for code in frozen["decisions"]] == [-2, -2]
+        assert [new["individual"][code]["signed_score"] for code in frozen["decisions"]] == [-1, -2]
+        assert new["source_scoring_version"] == 4 and new["evaluation_version"] == 5
+        assert new["aggregate"]["hold"]["signed_score_mean"] == -1.5
+        assert "-1 up to 5%" in new["score_formula"] and "score-v5" in new_path.name
+        assert forecast.read_bytes() == original and old_path.read_bytes() == old_bytes
+
+def test_v6_freezes_basis_before_returns_and_keeps_cost_independent(monkeypatch):
+    monkeypatch.setattr(plan, "CURRENT_EVALUATION_VERSION", 6)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        duoyu, dgf, decisions, hold = setup_inputs(root)
+        forecast = root / "1116_2026-11-16_0900_prediction.md"
+        history = {date(2026, 11, 13): (100., 0.), date(2026, 11, 16): (105.18, 0.),
+                   date(2026, 11, 17): (105.18, 0.)}
+        decisions.write_text(json.dumps({"159583": {"action": "hold", "evidence": "no direct buy signal",
+            "decision_basis": {"score": 1, "rationale": "Only broad-market risk; restraint is supported, no ETF buy signal"}}}))
+        with patch.object(plan, "next_session", return_value=date(2026, 11, 16)), patch.object(plan, "prices", return_value=history), patch.object(plan, "turnover_snapshot", return_value={"status": "unavailable"}):
+            frozen = plan.freeze(duoyu, dgf, decisions, hold, forecast, at(16))
+        original = forecast.read_bytes()
+        assert frozen["scoring"]["version"] == 6
+        assert frozen["decisions"]["159583"]["decision_basis"]["score"] == 1
+        with patch.object(plan, "prices", return_value=history), patch.object(plan, "TURNOVER_MODULE", root / "missing-module"):
+            reviewed = plan.review(forecast, plan.feedback_path(forecast, at(17, 15, 5)), at(17, 15, 5))
+        row = reviewed["individual"]["159583"]
+        assert row["signed_score"] == -2
+        assert row["decision_basis"] == {"score": 1, "rationale": "Only broad-market risk; restraint is supported, no ETF buy signal"}
+        assert reviewed["aggregate"]["signed_score_mean"] == -2
+        assert "决策依据评分（预测时冻结）：+1" in plan.feedback_path(forecast, at(17, 15, 5)).read_text()
+        assert forecast.read_bytes() == original
+
+def test_v6_rejects_unfrozen_or_invalid_basis(monkeypatch):
+    monkeypatch.setattr(plan, "CURRENT_EVALUATION_VERSION", 6)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        duoyu, dgf, decisions, hold = setup_inputs(root)
+        forecast = root / "1116_2026-11-16_0900_prediction.md"
+        with patch.object(plan, "next_session", return_value=date(2026, 11, 16)):
+            with pytest.raises(ValueError, match="decision_basis"):
+                plan.freeze(duoyu, dgf, decisions, hold, forecast, at(16))
+            decisions.write_text(json.dumps({"159583": {"action": "hold", "evidence": "wait",
+                "decision_basis": {"score": True, "rationale": "unsupported"}}}))
+            with pytest.raises(ValueError, match="decision_basis"):
+                plan.freeze(duoyu, dgf, decisions, hold, forecast, at(16))
 
 def test_feedback_uses_frozen_opposing_author_posts_not_later_html():
     with TemporaryDirectory() as directory:

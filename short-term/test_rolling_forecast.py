@@ -19,6 +19,7 @@ def test_market_direction_excludes_sector_and_balances_sources(tmp_path, monkeyp
     duoyu = tmp_path / "1116-多鱼朋友圈_2026-11-12_2026-11-16.html"
     dgf = tmp_path / "1116_大锅饭_2026-11-12_2026-11-16.html"
     _html(duoyu, [("market", -2, "大盘整体/仓位管理"),
+                   ("neutral-market", 0, "大盘整体"),
                    ("sector1", 2, "光通信"), ("sector2", 2, "存储"),
                    ("sector3", 2, "新能源")])
     _html(dgf, [("other-market", 1, "大盘整体")])
@@ -26,8 +27,8 @@ def test_market_direction_excludes_sector_and_balances_sources(tmp_path, monkeyp
     monkeypatch.setattr(sys, "argv", ["rolling_forecast.py", str(duoyu), str(dgf), "--codes", "300308", "--window-days", "5"])
     rolling.main()
     output = capsys.readouterr().out
-    assert "多鱼 全帖: 4篇，均分 +1.00" in output
-    assert "多鱼" in output and "可比大盘信号: 1篇，均分 -2.00" in output
+    assert "多鱼 全帖: 5篇（非零4篇），非零均分 +1.00" in output
+    assert "多鱼" in output and "可比大盘信号: 2篇（非零1篇），非零均分 -2.00" in output
     assert "合并大盘方向: 看跌（双源均分再等权 -0.50" in output
     assert "样本不足" in output
 
@@ -40,6 +41,7 @@ def test_market_direction_needs_both_sources(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(rolling, "previous_complete_session", lambda _codes, _now: date(2026, 11, 13))
     monkeypatch.setattr(rolling, "turnover_snapshot", lambda _prior: {"status": "unavailable", "reason": "no dated data"})
     monkeypatch.setattr(sys, "argv", ["rolling_forecast.py", str(duoyu), str(dgf), "--codes", "300308", "--window-days", "5"])
-    duoyu.write_text(duoyu.read_text().replace("依据：独立判断", "依据：方向信息不足：仅资讯转述"))
     rolling.main()
-    assert "合并大盘方向: 来源缺口；不以单一来源代替双源" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "可比大盘信号: 1篇（非零0篇），来源缺口" in output
+    assert "合并大盘方向: 来源缺口；不以单一来源代替双源" in output

@@ -176,26 +176,28 @@ def main() -> None:
             print("  仅纳入目标日09:30前帖子；09:30起排除。HTML 包含目标日期，不保证当天帖子完整。")
         else:
             print("  目标日不在五日 HTML 范围内：无法纳入目标日09:30前帖子；仅用此前已收录帖子预测。")
-        print("  大盘合并口径：仅大盘整体（含兼及其他领域）、未来两个交易日；其他范围或期限只进入全帖分布。")
+        print("  大盘合并口径：仅大盘整体（含兼及其他领域）、未来两个交易日的非零方向帖；其他范围或期限只进入全帖分布。")
         source_means = []
         eligible_scores = []
         source_counts = []
         for label, source in sources.items():
             posts = [post for post in source.values() if first <= post.timestamp.date() and post.timestamp < cutoff]
             scores = [post.score for post in posts]
+            directional = [score for score in scores if score != 0]
             counts = {score: scores.count(score) for score in range(-2, 3)}
-            average = sum(scores) / len(scores) if scores else None
-            print(f"  {label} 全帖: {len(scores)}篇，均分 {average:+.2f} / {direction(average)}" if average is not None else f"  {label} 全帖: 0篇，无信号")
+            average = sum(directional) / len(directional) if directional else None
+            print(f"  {label} 全帖: {len(scores)}篇（非零{len(directional)}篇），非零均分 {average:+.2f} / {direction(average)}" if average is not None else f"  {label} 全帖: {len(scores)}篇（非零0篇），无方向信号")
             print(f"    分布 -2/-1/0/+1/+2: {'/'.join(str(counts[x]) for x in range(-2, 3))}")
             eligible = [post.score for post in posts if market_eligible(post)]
-            if eligible:
-                mean = sum(eligible) / len(eligible)
-                source_counts.append(len(eligible))
+            comparable = [score for score in eligible if score != 0]
+            if comparable:
+                mean = sum(comparable) / len(comparable)
+                source_counts.append(len(comparable))
                 source_means.append(mean)
-                eligible_scores.extend(eligible)
-                print(f"    可比大盘信号: {len(eligible)}篇，均分 {mean:+.2f} / {direction(mean)}")
+                eligible_scores.extend(comparable)
+                print(f"    可比大盘信号: {len(eligible)}篇（非零{len(comparable)}篇），非零均分 {mean:+.2f} / {direction(mean)}")
             else:
-                print("    可比大盘信号: 0篇，来源缺口")
+                print(f"    可比大盘信号: {len(eligible)}篇（非零0篇），来源缺口（无方向帖）")
         if len(source_means) != len(sources):
             print(f"  合并大盘方向: 来源缺口；不以单一来源代替{source_label}")
         else:
