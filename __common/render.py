@@ -201,7 +201,7 @@ def render_draft(*, raw_text: str, summaries: dict[str, str], focus_owners,
                  categories, classify, source_name: str,
                  source_url: str | None = None, date_range: tuple[str, str] | None = None,
                  legend: str | None = DEFAULT_LEGEND, manifest=None,
-                 image_resolver=None) -> str:
+                 image_resolver=None, allow_unscored=False) -> str:
     """Build the shared draft HTML. categories: 有序 [(id, label, icon, bg|None)]。
 
     输出单一时间流：全部 kept 帖跨类别按发帖时间降序（最新在上），每卡带
@@ -219,7 +219,7 @@ def render_draft(*, raw_text: str, summaries: dict[str, str], focus_owners,
         raise ValueError("raw topic ID 重复")
 
     if manifest is not None:
-        manifest_errors, _counts = validate_manifest(manifest, ids)
+        manifest_errors, _counts = validate_manifest(manifest, ids, allow_unscored=allow_unscored)
         if manifest_errors:
             raise ValueError('；'.join(manifest_errors))
         kept = set(kept_ids(manifest, ids))
@@ -241,7 +241,7 @@ def render_draft(*, raw_text: str, summaries: dict[str, str], focus_owners,
     counts: dict[str, int] = {key: 0 for key in cat_by_id}
     entries: list[tuple[RawPost, tuple]] = []
     for post in kept_list:
-        category = classify(post)
+        category = 'notice' if allow_unscored and manifest is not None and manifest[post.topic_id].get('score') is False else classify(post)
         if category not in cat_by_id:
             raise ValueError(f"帖子 {post.topic_id}：classify 返回未知类别 {category!r}")
         counts[category] += 1
@@ -252,10 +252,14 @@ def render_draft(*, raw_text: str, summaries: dict[str, str], focus_owners,
     for post, (cat_id, _label, icon, bg) in entries:
         when = post.dt.strftime('%Y-%m-%d %H:%M') if post.dt else '时间未知'
         ts_attr = f' data-ts="{when}"' if post.dt else ''
-        style_attr = f' style="background:{bg}"' if bg else ''
+        has_energy = post.score_display != '无能量评分'
+        energy_attr = ' data-has-energy="1"' if has_energy else ''
+        notice_attr = ' data-unscored="1"' if cat_id == 'notice' else ''
+        card_bg = '#e8e8e6' if has_energy or cat_id == 'notice' else bg
+        style_attr = f' style="background:{card_bg}"' if card_bg else ''
         cards.append(
             f'<article class="post-card" data-post-id="{esc(post.topic_id)}" '
-            f'data-category="{esc(cat_id)}" data-title="{esc(post.title)}"{ts_attr}{style_attr}>\n'
+            f'data-category="{esc(cat_id)}" data-title="{esc(post.title)}"{ts_attr}{energy_attr}{notice_attr}{style_attr}>\n'
             f'<h3>{icon} {esc(post.title[:15])}</h3>\n'
             f'<p class="meta">发布 {when} · {esc(post.score_display)} · '
             f'Topic ID <code>{esc(post.topic_id)}</code></p>\n'

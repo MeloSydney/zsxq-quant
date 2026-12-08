@@ -118,9 +118,11 @@ class RenderDuoyuTests(unittest.TestCase):
             source_name=MODULE.SOURCE_NAME,
             manifest=filter_mod.load(self.filter_path),
             image_resolver=resolver,
+            allow_unscored=True,
         )
         MODULE.atomic_write(self.draft_path, draft)
-        final = MODULE.apply(draft, MODULE.load_json(self.reviewed_path))
+        unscored = filter_mod.notice_ids(filter_mod.load(self.filter_path), filter_mod.load(self.filter_path))
+        final = MODULE.apply(draft, MODULE.load_json(self.reviewed_path), unscored_ids=unscored)
         MODULE.atomic_write(self.final_path, final)
         return draft, final
 
@@ -171,7 +173,70 @@ class RenderDuoyuTests(unittest.TestCase):
         )
         self.assertEqual(errors, [])
         self.assertEqual(stats, {"J": 2, "kept": 1, "excluded": 1,
-                                 "counts": {"host-info": 1, "qa": 0}})
+                                 "counts": {"host-info": 1, "qa": 0, "notice": 0}})
+
+    def test_administrative_notice_visible_but_unscored(self):
+        notice_id = "45548215588481548"
+        raw = RAW.replace('## 🙋 用户提问',
+                          f'''## ⭐ 无分 | 11-02 08:00 | 会议通知 | ID `{notice_id}`
+
+会议链接及入群方式。
+
+---
+
+## 🙋 用户提问''')
+        self.raw_path.write_text(raw, encoding="utf-8")
+        filter_mod.save({**MANIFEST, notice_id: {"keep": True, "score": False,
+                                                "reason": "纯行政会议及入群通知，无观点"}}, self.filter_path)
+        legacy_errors, _ = filter_mod.validate_manifest(filter_mod.load(self.filter_path), ["111", "222", notice_id])
+        self.assertTrue(legacy_errors)  # DGF/default manifests reject score:false.
+        self.summaries_path.write_text(json.dumps({**SUMMARIES, notice_id: "会议链接及入群方式。"}), encoding="utf-8")
+        argv = ["render_duoyu.py", str(self.raw_path), str(self.summaries_path),
+                str(self.reviewed_path), str(self.filter_path), str(self.draft_path), str(self.final_path)]
+        with patch.object(sys, "argv", argv):
+            MODULE.main()
+        final = self.final_path.read_text(encoding="utf-8")
+        notice = re.search(rf'<article[^>]*data-post-id="{notice_id}"[^>]*>.*?</article>', final, re.S).group(0)
+        self.assertIn('data-category="notice"', notice)
+        self.assertIn('data-unscored="1"', notice)
+        self.assertIn('background:#e8e8e6', notice)
+        self.assertIn('会议链接及入群方式', notice)
+        self.assertNotIn('market-stance', notice)
+        self.assertNotIn(f'<li data-post-id="{notice_id}"', final)
+        self.assertIn('市场态度：+1', final)
+        errors, _ = validate(raw_path=self.raw_path, draft_path=self.draft_path,
+                             reviewed_path=self.reviewed_path, final_path=self.final_path,
+                             focus_owners=MODULE.FOCUS_OWNERS, categories=[c[0] for c in MODULE.CATEGORIES],
+                             manifest_path=self.filter_path, classify=MODULE.classify)
+        self.assertEqual(errors, [])
+        self.reviewed_path.write_text('[]', encoding='utf-8')
+        errors, _ = validate(raw_path=self.raw_path, draft_path=self.draft_path,
+                             reviewed_path=self.reviewed_path, final_path=self.final_path,
+                             focus_owners=MODULE.FOCUS_OWNERS, categories=[c[0] for c in MODULE.CATEGORIES],
+                             manifest_path=self.filter_path, classify=MODULE.classify)
+        self.assertTrue(any('reviewed JSON' in error for error in errors), errors)
+
+    def test_all_notice_window_accepts_only_empty_review(self):
+        filter_mod.save({"111": {"keep": True, "score": False, "reason": "纯会议通知"},
+                         "222": MANIFEST["222"]}, self.filter_path)
+        self.reviewed_path.write_text('[]', encoding='utf-8')
+        draft, final = self.render()
+        self.assertIn('data-unscored="1"', draft)
+        self.assertNotIn('class="market-stance"', final)
+        self.assertNotIn('<li data-post-id="111"', final)
+        errors, _ = validate(raw_path=self.raw_path, draft_path=self.draft_path,
+                             reviewed_path=self.reviewed_path, final_path=self.final_path,
+                             focus_owners=MODULE.FOCUS_OWNERS, categories=[c[0] for c in MODULE.CATEGORIES],
+                             manifest_path=self.filter_path, classify=MODULE.classify)
+        self.assertEqual(errors, [])
+        self.reviewed_path.write_text(json.dumps(REVIEWED), encoding='utf-8')
+        with self.assertRaises(ValueError):
+            self.render()
+        errors, _ = validate(raw_path=self.raw_path, draft_path=self.draft_path,
+                             reviewed_path=self.reviewed_path, final_path=self.final_path,
+                             focus_owners=MODULE.FOCUS_OWNERS, categories=[c[0] for c in MODULE.CATEGORIES],
+                             manifest_path=self.filter_path, classify=MODULE.classify)
+        self.assertTrue(any('reviewed JSON' in error for error in errors), errors)
 
     def test_summaries_covering_excluded_post_fail_closed(self):
         manifest = dict(MANIFEST)

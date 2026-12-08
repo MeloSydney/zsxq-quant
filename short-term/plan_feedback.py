@@ -20,7 +20,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
-from rolling_forecast import TURNOVER_MODULE, prices, turnover_snapshot
+from rolling_forecast import TURNOVER_MODULE, chat_capture_time, chat_paths, prices, source_cards, turnover_snapshot
 
 
 def board_citations(picks: dict, boards: dict, sources: dict[str, Path], now: datetime) -> dict:
@@ -31,12 +31,16 @@ def board_citations(picks: dict, boards: dict, sources: dict[str, Path], now: da
         raise ValueError("Board snapshot must be captured today before freeze")
     posts = {}
     for source, path in sources.items():
-        soup = BeautifulSoup(path.read_text(encoding="utf-8"), "html.parser")
         posts[source] = {}
+        if source == "brucechat":
+            posts[source] = {post_id: (post.timestamp.strftime("%Y-%m-%d %H:%M"), post.scope, post.score)
+                             for post_id, post in source_cards(source, path).items()}
+            continue
+        soup = BeautifulSoup(path.read_text(encoding="utf-8"), "html.parser")
         for card in soup.select("article.post-card"):
             stance = card.select_one('p.market-stance[data-source="analysis"]')
             if stance is not None:
-                posts[source][card.get("data-post-id")] = (card.get("data-ts"), stance.get_text(" ", strip=True))
+                posts[source][card.get("data-post-id")] = (card.get("data-ts"), stance.get_text(" ", strip=True), None)
         for card in soup.select("article.sub-card"):
             stance = card.select_one('p.market-stance[data-source="analysis"]')
             meta = card.select_one("p.meta")
@@ -46,15 +50,15 @@ def board_citations(picks: dict, boards: dict, sources: dict[str, Path], now: da
             link = card.select_one("a[href*='douyin.com/video/']")
             if m and link:
                 vid = link.get("href", "").rstrip("/").split("/")[-1]
-                posts[source][vid] = (f"{m.group(1)} {m.group(2)}", stance.get_text(" ", strip=True))
+                posts[source][vid] = (f"{m.group(1)} {m.group(2)}", stance.get_text(" ", strip=True), None)
     result = {}
     for code, item in picks.items():
         stock_boards = boards.get("stocks", {}).get(code)
-        if not isinstance(stock_boards, dict) or not stock_boards:
-            raise ValueError(f"{code}: missing board membership")
         citations = item.get("board_evidence", [])
         if not isinstance(citations, list):
             raise ValueError(f"{code}: board_evidence must be a list")
+        if citations and (not isinstance(stock_boards, dict) or not stock_boards):
+            raise ValueError(f"{code}: missing board membership")
         result[code] = []
         for cite in citations:
             if not isinstance(cite, dict):
@@ -65,8 +69,9 @@ def board_citations(picks: dict, boards: dict, sources: dict[str, Path], now: da
                     or not isinstance(scope, str) or len(scope.strip()) < 2
                     or not isinstance(rationale, str) or not rationale.strip()):
                 raise ValueError(f"{code}: board citation needs real source/post/board and rationale")
-            stamp, stance = posts[source][post_id]
-            if scope not in stance or datetime.strptime(stamp, "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI) > now:
+            stamp, stance, post_score = posts[source][post_id]
+            if (scope not in stance or (source == "brucechat" and post_score == 0)
+                    or datetime.strptime(stamp, "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI) > now):
                 raise ValueError(f"{code}: cited scope not in post stance or post is in future")
             board_name = stock_boards[board_code]
             relevance = ("exact" if scope == board_name else "related" if scope in board_name or board_name in scope
@@ -78,7 +83,7 @@ def board_citations(picks: dict, boards: dict, sources: dict[str, Path], now: da
 
 def post_citations(picks: dict, sources: dict[str, Path], cutoff: datetime) -> dict:
     """Freeze cited author judgments, not later HTML or free-text guesses."""
-    from rolling_forecast import detailed_cards
+    from rolling_forecast import source_cards
     posts = {}
     result = {}
     for code, item in picks.items():
@@ -92,35 +97,39 @@ def post_citations(picks: dict, sources: dict[str, Path], cutoff: datetime) -> d
                 raise ValueError(f"{code}: post_refs need source and post_id")
             source, post_id = ref["source"], ref["post_id"]
             if source in sources and source not in posts:
-                posts[source] = detailed_cards(sources[source])
+                posts[source] = source_cards(source, sources[source])
             if source not in posts or post_id not in posts[source] or (source, post_id) in seen:
                 raise ValueError(f"{code}: missing or duplicate cited post {source}/{post_id}")
             seen.add((source, post_id))
             post = posts[source][post_id]
-            if post.timestamp.replace(tzinfo=SHANGHAI) > cutoff:
+            if post.timestamp.replace(tzinfo=SHANGHAI) > cutoff or (source == "brucechat" and not post.time_known and post.timestamp.date() == cutoff.date()):
                 raise ValueError(f"{code}: cited post after source cutoff")
             result[code].append({"source": source, "post_id": post_id,
-                                 "post_time": post.timestamp.isoformat(), "score": post.score,
+                                 "post_time": post.timestamp.date().isoformat() if not post.time_known else post.timestamp.isoformat(),
+                                 "time_known": post.time_known, "score": post.score,
                                  "scope": post.scope, "timescale": post.timescale})
     return result
 
 def market_context(sources: dict[str, Path], cutoff: datetime, late: bool) -> dict:
     """Freeze sentiment without promoting sector posts to broad-market evidence."""
-    from rolling_forecast import detailed_cards, market_eligible
+    from rolling_forecast import market_eligible
     context = {}
     for source, path in sources.items():
-        posts = detailed_cards(path, require_scope=False)
+        posts = source_cards(source, path, require_scope=False)
         visible = [(post_id, post) for post_id, post in posts.items()
                    if (post.timestamp.replace(tzinfo=SHANGHAI) < cutoff if late else
-                       post.timestamp.replace(tzinfo=SHANGHAI) <= cutoff)]
+                       post.timestamp.replace(tzinfo=SHANGHAI) <= cutoff) and
+                   (source != "brucechat" or post.time_known or post.timestamp.date() < cutoff.date())]
         broad = [(post_id, post) for post_id, post in visible if market_eligible(post)]
         context[source] = {
             "all_count": len(visible),
             "all_mean": round(sum(post.score for _, post in visible) / len(visible), 4) if visible else None,
             "broad_count": len(broad),
             "broad_mean": round(sum(post.score for _, post in broad) / len(broad), 4) if broad else None,
-            "broad_posts": [{"post_id": post_id, "post_time": post.timestamp.isoformat(),
-                             "score": post.score, "scope": post.scope, "timescale": post.timescale}
+            "broad_posts": [{"post_id": post_id,
+                             "post_time": post.timestamp.date().isoformat() if not post.time_known else post.timestamp.isoformat(),
+                             "time_known": post.time_known, "score": post.score,
+                             "scope": post.scope, "timescale": post.timescale}
                             for post_id, post in broad],
         }
     return context
@@ -271,8 +280,9 @@ def save_new(path: Path, payload: dict) -> None:
             refs = item.get("post_attribution", [])
             if refs:
                 for ref in refs:
-                    source = {"duoyu": "多鱼", "dgf": "大锅饭", "brucegold": "布鲁斯（字幕/未经人工复核）"}.get(ref["source"], ref["source"])
-                    lines.append(f"  帖子对照：{source} {ref['post_time']} ID {ref['post_id']} "
+                    source = {"duoyu": "多鱼", "dgf": "大锅饭", "brucegold": "布鲁斯（字幕/未经人工复核）", "brucechat": "布鲁斯群聊"}.get(ref["source"], ref["source"])
+                    stamp = ref["post_time"] if ref.get("time_known", True) else ref["post_time"][:10] + " 时间未标"
+                    lines.append(f"  帖子对照：{source} {stamp} ID {ref['post_id']} "
                                  f"({ref['scope']} / {ref['timescale']}, {ref['score']:+d}) — {ref['alignment']}"
                                  + (f"；板块关联 {ref['board_relevance']}" if 'board_relevance' in ref else ""))
                 if item.get("attribution_status") == "partial_frozen_board_only":
@@ -284,7 +294,7 @@ def save_new(path: Path, payload: dict) -> None:
             if context:
                 for name, entry in context.items():
                     broad_mean = entry["broad_mean"]
-                    source = {"duoyu": "多鱼", "dgf": "大锅饭", "brucegold": "布鲁斯（字幕/未经人工复核）"}.get(name, name)
+                    source = {"duoyu": "多鱼", "dgf": "大锅饭", "brucegold": "布鲁斯（字幕/未经人工复核）", "brucechat": "布鲁斯群聊"}.get(name, name)
                     if broad_mean is None:
                         lines.append(f"  {source}可比大盘：来源缺口，不能判断与该股是否相悖")
                         continue
@@ -298,7 +308,7 @@ def save_new(path: Path, payload: dict) -> None:
         if context:
             lines.append("冻结五日全帖情绪（混合范围和期限，仅作背景，不作逐股方向判断）：")
             for name, entry in context.items():
-                source = {"duoyu": "多鱼", "dgf": "大锅饭", "brucegold": "布鲁斯（字幕/未经人工复核）"}.get(name, name)
+                source = {"duoyu": "多鱼", "dgf": "大锅饭", "brucegold": "布鲁斯（字幕/未经人工复核）", "brucechat": "布鲁斯群聊"}.get(name, name)
                 mean = entry["all_mean"]
                 lines.append(f"- {source}：{mean:+.2f}（{entry['all_count']}篇）" if mean is not None else f"- {source}：无样本")
             lines.append("同一大盘信号用于多只持仓是相关样本，不计作多次独立验证；旧档无冻结市场背景时不读取后来的 HTML 回填。")
@@ -377,7 +387,7 @@ def hold_decision_score(return_percent: float, band: float = NEUTRAL_BAND_PERCEN
 def freeze(duoyu: Path, dgf: Path, decisions: Path, hold: Path,
            output: Path, now: datetime | None = None, boards: Path | None = None,
            target_session: date | None = None, trust_preopen_source: bool = False,
-           brucegold: Path | None = None) -> dict:
+           brucegold: Path | None = None, brucechat: Path | None = None) -> dict:
     now = now or datetime.now(SHANGHAI)
     if now.tzinfo is None:
         raise ValueError("Freeze timestamp must include a timezone")
@@ -437,7 +447,8 @@ def freeze(duoyu: Path, dgf: Path, decisions: Path, hold: Path,
                 > source_cutoff.timestamp()):
             raise ValueError("Intraday board snapshot was not preserved before 09:30")
     board_data = json.loads(boards.read_text(encoding="utf-8")) if boards else None
-    source_map = {"duoyu": duoyu, "dgf": dgf, **({"brucegold": brucegold} if brucegold else {})}
+    source_map = {"duoyu": duoyu, "dgf": dgf, **({"brucegold": brucegold} if brucegold else {}),
+                  **({"brucechat": brucechat} if brucechat else {})}
     citations = board_citations(picks, board_data, source_map, source_cutoff) if board_data else {}
     # Date range must be an actually complete five-day analysis period; never repurpose
     # today's final content to manufacture an old prediction.
@@ -448,16 +459,32 @@ def freeze(duoyu: Path, dgf: Path, decisions: Path, hold: Path,
     if (last - first).days != 4 or last not in ((now.date(), now.date() - timedelta(days=1)) if late else (now.date(),)):
         raise ValueError("Final HTML must cover the current five-day issue or a preopen prior-day issue")
     from rolling_forecast import cards
-    for path in (duoyu, dgf) + ((brucegold,) if brucegold else ()):
-        if late and not trust_preopen_source:
+    chat_artifacts = chat_paths(brucechat) if brucechat else ()
+    if brucechat:
+        chat_posts = source_cards("brucechat", brucechat)
+        captured = chat_capture_time(brucechat)
+        if captured > now or (late and captured > source_cutoff):
+            raise ValueError("Chat capture is after source cutoff")
+        raw, _ = chat_artifacts
+        chat_last = date.fromisoformat(json.loads(raw.read_text(encoding="utf-8"))["days"][-1])
+        if chat_last > last:
+            raise ValueError("Chat issue extends beyond final HTML period")
+    for path in (duoyu, dgf) + ((brucegold,) if brucegold else ()) + ((brucechat,) + chat_artifacts if brucechat else ()):
+        if late and (not trust_preopen_source or brucechat and (path == brucechat or path in chat_artifacts)):
             stat = path.stat()
             if (max(stat.st_mtime, stat.st_ctime, getattr(stat, "st_birthtime", float("inf")))
                     > source_cutoff.timestamp()):
-                raise ValueError(f"{path}: final HTML was not preserved before 09:30")
+                raise ValueError(f"{path}: source artifact was not preserved before 09:30")
+        if path in chat_artifacts or path == brucechat:
+            continue
         for stamp, _ in cards(path).values():
             post_time = stamp.replace(tzinfo=SHANGHAI)
             if (late and post_time >= source_cutoff) or (not late and post_time > now):
                 raise ValueError(f"{path}: post timestamp after source cutoff")
+    if brucechat and any(post.timestamp.replace(tzinfo=SHANGHAI) > source_cutoff or
+                         (not post.time_known and post.timestamp.date() == source_cutoff.date())
+                         for post in chat_posts.values()):
+        raise ValueError("Chat block timestamp after source cutoff")
     post_refs = post_citations(picks, source_map, source_cutoff)
     # efinance history confirms the previous completed session, never weekday arithmetic.
     history = prices(codes[0], now.date() - timedelta(days=45), now.date())
@@ -491,8 +518,11 @@ def freeze(duoyu: Path, dgf: Path, decisions: Path, hold: Path,
         "source_cutoff": source_cutoff.isoformat(),
         **({"preopen_source_mtime_trusted": True} if late and trust_preopen_source else {}),
         "first_target_session": target.isoformat(),
-        "source_html": {label: {"path": str(path.resolve()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-                        for label, path in (("duoyu", duoyu), ("dgf", dgf)) + ((("brucegold", brucegold),) if brucegold else ())},
+        "source_html": {label: {"path": str(path.resolve()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                               **({"artifacts": {kind: {"path": str(artifact.resolve()), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+                                                   for kind, artifact in zip(("html", "raw", "scores"), (path, *chat_artifacts))}}
+                                   if label == "brucechat" else {})}
+                        for label, path in source_map.items()},
         "market_context": market_context(source_map, source_cutoff, late),
         "target_horizon": "next_two_observed_trading_sessions",
         "scoring": {"version": CURRENT_EVALUATION_VERSION, "neutral_band_percent": NEUTRAL_BAND_PERCENT,
@@ -794,6 +824,7 @@ def main() -> None:
     make.add_argument("duoyu", type=Path)
     make.add_argument("dgf", type=Path)
     make.add_argument("--brucegold", type=Path, default=None, help="BruceGold 字幕汇总 HTML（可选第三源）")
+    make.add_argument("--brucechat", type=Path, default=None, help="BruceGold 群聊 HTML（可选第四源）")
     make.add_argument("--decisions", type=Path, required=True)
     make.add_argument("--hold", type=Path, default=Path(__file__).with_name("hold"))
     make.add_argument("--boards", type=Path, help="Current efinance board snapshot for cited board evidence")
@@ -824,7 +855,7 @@ def main() -> None:
             payload = freeze(args.duoyu, args.dgf, args.decisions, args.hold, output, now=now,
                              boards=args.boards, target_session=target,
                              trust_preopen_source=args.trust_preopen_source,
-                             brucegold=args.brucegold)
+                             brucegold=args.brucegold, brucechat=args.brucechat)
             print(f"Frozen {len(payload['decisions'])} decisions: {output}")
         elif args.command == "status":
             state = archive_status(args.archive, datetime.now(SHANGHAI).date())

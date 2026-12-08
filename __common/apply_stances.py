@@ -44,6 +44,8 @@ def timeline_html(cards, reviewed) -> str:
              '<h2>市场评分时间线</h2>', '<ol>']
     previous_day = None
     for card in cards:
+        if 'data-unscored="1"' in card.group(1):
+            continue
         title = TITLE.search(card.group(1))
         timestamp = TIMESTAMP.search(card.group(1))
         if title is None or timestamp is None:
@@ -53,8 +55,12 @@ def timeline_html(cards, reviewed) -> str:
             raise ValueError(f"帖子 {card.group(2)} 发布时间格式无效：{when}")
         day = when[:10]
         separator = ' class="new-day"' if previous_day is not None and previous_day != day else ''
-        score = reviewed[card.group(2)].score
-        score_text = f'{score:+d}' if score else '0'
+        has_energy = 'data-has-energy="1"' in card.group(1)
+        if has_energy:
+            score_text = '—'
+        else:
+            score = reviewed[card.group(2)].score
+            score_text = f'{score:+d}' if score else '0'
         lines.append(f'<li{separator} data-post-id="{escape(card.group(2), quote=True)}">'
                      f'<strong>{score_text}</strong> · <span>{title.group(1)}</span> · '
                      f'<time datetime="{escape(when, quote=True)}">{escape(when)}</time></li>')
@@ -63,7 +69,7 @@ def timeline_html(cards, reviewed) -> str:
     return '\n'.join(lines)
 
 
-def apply(draft: str, records, origin: str = DEFAULT_ORIGIN) -> str:
+def apply(draft: str, records, origin: str = DEFAULT_ORIGIN, *, unscored_ids=frozenset()) -> str:
     if draft.count("</style>") != 1 or draft.count("<!doctype html>") != 1:
         raise ValueError("分析 HTML 缺少唯一文档头或样式插入点")
     cards = list(ARTICLE.finditer(draft))
@@ -72,7 +78,15 @@ def apply(draft: str, records, origin: str = DEFAULT_ORIGIN) -> str:
     card_ids = [c.group(2) for c in cards]
     if len(card_ids) != len(set(card_ids)):
         raise ValueError("分析卡片 ID 重复")
-    reviewed = validate(records, card_ids)
+    if {c.group(2) for c in cards if 'data-unscored="1"' in c.group(1)} != set(unscored_ids):
+        raise ValueError("不计分卡片与 manifest 不一致")
+    scored = [i for i in card_ids if i not in unscored_ids]
+    if not scored and unscored_ids:
+        if records:
+            raise ValueError("不计分公告不得有 reviewed 记录")
+        reviewed = {}
+    else:
+        reviewed = validate(records, scored)
     for card in cards:
         body = card.group(3)
         if body.count('class="raw-block"') != 1 or body.count('class="summary"') != 1:
@@ -87,6 +101,10 @@ def apply(draft: str, records, origin: str = DEFAULT_ORIGIN) -> str:
         old = STANCE.findall(body)
         if len(old) > 1:
             raise ValueError(f"帖子 {card.group(2)} 有重复市场态度行")
+        if card.group(2) in unscored_ids:
+            if old:
+                raise ValueError(f"帖子 {card.group(2)} 不计分公告不得含市场态度行")
+            continue
         annotation = stance_html(reviewed[card.group(2)], origin=origin)
         if old:
             body = STANCE.sub(annotation, body, count=1)

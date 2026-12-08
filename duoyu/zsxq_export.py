@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,7 +25,7 @@ GROUP_ID = "15284854485542"
 GROUP_NAME = "多鱼朋友圈"
 GROUP_URL = f"https://wx.zsxq.com/group/{GROUP_ID}"
 API_BASE = "https://api.zsxq.com/v2/groups"
-OUTPUT_DIR = Path("/Users/melo/doc-Dgf/duoyu")
+OUTPUT_DIR = Path(__file__).parent / "duoyu.html"
 CST = timezone(timedelta(hours=8))
 FOCUS_AUTHORS = frozenset({"求学", "大牛"})
 
@@ -216,7 +217,7 @@ def extract_images(topic: dict) -> list[dict[str, str]]:
     return images
 
 
-def prepare_images(posts: list[dict], output_dir: Path, prefix: str) -> Path | None:
+def prepare_images(posts: list[dict], output_dir: Path, prefix: str, timings: dict[str, float] | None = None) -> Path | None:
     """下载附图到旁路临时目录并运行 Vision OCR；识别失败绝不臆造文字。
 
     文件统一命名 {topic_id}-{序号}.jpg（非 JPEG 源经 sips 转换，保证 md 占位符
@@ -229,6 +230,7 @@ def prepare_images(posts: list[dict], output_dir: Path, prefix: str) -> Path | N
     if not image_refs:
         return None
     directory = Path(tempfile.mkdtemp(prefix=prefix + ".images.", dir=output_dir))
+    transfer_started = time.perf_counter()
     paths = []
     for post, image, index in image_refs:
         url = image["url"]
@@ -270,6 +272,9 @@ def prepare_images(posts: list[dict], output_dir: Path, prefix: str) -> Path | N
                 )
         image["file"] = f"images/{post['topic_id']}-{index}.jpg"
         paths.append(str(target))
+    if timings is not None:
+        timings["图片下载及转换"] = time.perf_counter() - transfer_started
+    ocr_started = time.perf_counter()
     try:
         result = subprocess.run(["swift", str(Path(__file__).with_name("recognize_images.swift")), *paths],
                                 capture_output=True, text=True, check=True, timeout=300)
@@ -280,6 +285,8 @@ def prepare_images(posts: list[dict], output_dir: Path, prefix: str) -> Path | N
         raise RuntimeError(f"图片 OCR 失败：{exc.stderr.strip()}") from exc
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         raise RuntimeError(f"图片 OCR 失败：{exc}") from exc
+    if timings is not None:
+        timings["图片 OCR"] = time.perf_counter() - ocr_started
     for (_, image, _), text in zip(image_refs, recognized):
         image["ocr"] = text.strip()
     return directory
@@ -783,6 +790,9 @@ def main():
     if args.min_score is not None and not math.isfinite(args.min_score):
         parser.error("--min-score 必须是有限数值")
 
+    if not OUTPUT_DIR.is_symlink() or not OUTPUT_DIR.is_dir():
+        parser.error(f"输出软连接 duoyu.html 不存在或目标目录不可用：{OUTPUT_DIR}")
+
     # token 只允许从 .env 读取，避免通过命令行参数泄露到 shell 历史或进程列表
     try:
         token = read_token_from_env(args.env_file)
@@ -829,6 +839,8 @@ def main():
     else:
         print(f"模式：过滤评分 >= {min_score}")
 
+    timings: dict[str, float] = {"图片下载及转换": 0.0, "图片 OCR": 0.0}
+    stage_started = time.perf_counter()
     # 获取帖子；失败时不生成可能不完整的输出文件
     try:
         fetch_result = fetch_topics(token, start_date, end_date)
@@ -836,6 +848,8 @@ def main():
         daily_counts = build_daily_counts(topics, start_date, end_date)
     except RuntimeError as exc:
         parser.exit(1, f"导出失败：{exc}\n")
+    timings["API 分页"] = time.perf_counter() - stage_started
+    stage_started = time.perf_counter()
     print(
         f"API 分页返回 {fetch_result.api_item_count} 条；"
         f"日期范围内去重后保留 {len(topics)} 条；"
@@ -894,6 +908,7 @@ def main():
         + (f"（评分过滤 {filtered_count} 篇）" if filtered_count > 0 else "")
     )
     print(f"保留用户提问（q&a）帖子：{len(qa_posts)} 篇，写入独立章节")
+    timings["帖子格式化及审计"] = time.perf_counter() - stage_started
     # Only published HTML belongs in OUTPUT_DIR; raw and sidecar images live below it.
     raw_dir = OUTPUT_DIR / "_temp-file"
     mmdd = now.strftime("%m%d")
@@ -904,11 +919,12 @@ def main():
     temp_images = None
     try:
         raw_dir.mkdir(parents=True, exist_ok=True)
-        temp_images = prepare_images(all_posts + qa_posts, raw_dir, output_path.name)
+        temp_images = prepare_images(all_posts + qa_posts, raw_dir, output_path.name, timings)
     except (RuntimeError, OSError) as exc:
         if temp_images is not None:
             shutil.rmtree(temp_images, ignore_errors=True)
         parser.exit(1, f"导出失败：{exc}\n")
+    stage_started = time.perf_counter()
 
     markdown_document = generate_markdown(
         all_posts,
@@ -955,6 +971,7 @@ def main():
         if cleanup_error is not None:
             message += f"；临时文件清理失败：{cleanup_error}"
         parser.exit(1, message + "\n")
+    timings["Markdown 生成及发布"] = time.perf_counter() - stage_started
 
     print(f"\n导出完成！")
     print(f"文件路径：{output_path}")
@@ -978,6 +995,7 @@ def main():
     if not no_filter:
         print(f"评分过滤：{filtered_count} 篇非 q&a 帖子（评分<{min_score}或无评分）")
     print(f"日期范围：{start_date} ~ {end_date}")
+    print("阶段耗时（墙钟秒）：" + "；".join(f"{name} {elapsed:.3f}" for name, elapsed in timings.items()))
 
 
 if __name__ == "__main__":

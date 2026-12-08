@@ -28,6 +28,7 @@ FOCUS_OWNERS = {"求学", "大牛"}
 CATEGORIES = [
     ("host-info", "星主发言与信息帖", "📝", "#e7f2e4"),
     ("qa", "用户问答", "🙋", "#fbe3ea"),
+    ("notice", "行政通知（不计分）", "📌", "#e8e8e6"),
 ]
 SOURCE_NAME = "多鱼朋友圈"
 
@@ -99,9 +100,11 @@ def main() -> None:
         date_range=None,
         manifest=manifest,
         image_resolver=make_image_resolver(images_dir),
+        allow_unscored=True,
     )
     atomic_write(args.draft_html, draft)
-    final = apply(draft, records, origin=args.origin)
+    unscored = {post_id for post_id, entry in manifest.items() if entry.get("score") is False}
+    final = apply(draft, records, origin=args.origin, unscored_ids=unscored)
     atomic_write(args.final_html, final)
 
     kept = len(summaries)

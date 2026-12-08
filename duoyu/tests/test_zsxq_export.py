@@ -633,6 +633,8 @@ class MainWorkflowTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            link = root / "output-link"
+            link.symlink_to(root, target_is_directory=True)
             env_file = root / ".env"
             env_file.write_text("ZSXQ_ACCESS_TOKEN=fake-token\n", encoding="utf-8")
             env_file.chmod(0o600)
@@ -653,7 +655,7 @@ class MainWorkflowTests(unittest.TestCase):
                 temp_names.append(temp_file.name)
                 return temp_file
 
-            with patch.object(MODULE, "OUTPUT_DIR", root), patch.object(
+            with patch.object(MODULE, "OUTPUT_DIR", link), patch.object(
                 MODULE, "fetch_topics", return_value=result
             ), patch.object(
                 MODULE.tempfile,
@@ -675,7 +677,11 @@ class MainWorkflowTests(unittest.TestCase):
 
             outputs = list((root / "_temp-file").glob("*-多鱼朋友圈_raw_2026-11-01_2026-11-02.md"))
             self.assertEqual(len(outputs), 1)
-            self.assertEqual([entry.name for entry in root.iterdir() if entry.name != ".env"], ["_temp-file"])
+            self.assertEqual(
+                {entry.name for entry in root.iterdir() if entry.name != ".env"},
+                {"_temp-file", "output-link"},
+            )
+            self.assertTrue(link.is_symlink())
             self.assertFalse(list((root / "_temp-file").glob("*.tmp")))
             document = outputs[0].read_text(encoding="utf-8")
             self.assertTrue(document.startswith("# 多鱼朋友圈（原始数据）"))
@@ -827,6 +833,8 @@ class MainWorkflowTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            link = root / "output-link"
+            link.symlink_to(root, target_is_directory=True)
             env_file = root / ".env"
             env_file.write_text("ZSXQ_ACCESS_TOKEN=fake-token\n", encoding="utf-8")
             env_file.chmod(0o600)
@@ -841,7 +849,7 @@ class MainWorkflowTests(unittest.TestCase):
                 "--min-score",
                 "5",
             ]
-            with patch.object(MODULE, "OUTPUT_DIR", root), patch.object(
+            with patch.object(MODULE, "OUTPUT_DIR", link), patch.object(
                 MODULE, "fetch_topics", return_value=result
             ), patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()):
                 MODULE.main()
@@ -854,6 +862,30 @@ class MainWorkflowTests(unittest.TestCase):
             self.assertIn("用户 提问：", document)
             self.assertIn("多鱼 回答：", document)
             self.assertIn("评分过滤 1 篇", document)
+
+    def test_main_reports_zero_ocr_when_no_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "published"
+            output.mkdir()
+            link = root / "duoyu.html"
+            link.symlink_to(output, target_is_directory=True)
+            env_file = root / ".env"
+            env_file.write_text("ZSXQ_ACCESS_TOKEN=fake-token\n", encoding="utf-8")
+            env_file.chmod(0o600)
+            result = MODULE.FetchResult([topic(1, "2026-11-02T09:00:00+08:00")], 1, 1, 0, 0)
+            stdout = io.StringIO()
+            with patch.object(MODULE, "OUTPUT_DIR", link), patch.object(
+                MODULE, "fetch_topics", return_value=result
+            ), patch.object(sys, "argv", ["zsxq_export.py", "--env-file", str(env_file),
+                                   "--start", "2026-11-02", "--end", "2026-11-02"]), redirect_stdout(stdout):
+                MODULE.main()
+            report = stdout.getvalue()
+            self.assertIn("图片下载及转换 0.000；图片 OCR 0.000", report)
+            for label in ("API 分页", "帖子格式化及审计", "Markdown 生成及发布"):
+                self.assertRegex(report, label + r" \d+\.\d{3}")
+            self.assertEqual(len(list((output / "_temp-file").glob("*_raw_*.md"))), 1)
+
 
     def test_filter_options_reject_conflict_and_nonfinite_score(self):
         invalid_argvs = [

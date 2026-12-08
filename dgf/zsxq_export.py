@@ -4,6 +4,7 @@
 import json
 import re
 import sys
+import time
 import urllib.parse
 from html.parser import HTMLParser
 import urllib.request
@@ -14,7 +15,7 @@ from __common.fields import extract_files, extract_post_title, extract_score, ex
 
 GROUP_ID = "15522441811252"
 API_BASE = "https://api.zsxq.com/v2/groups"
-OUTPUT_DIR = Path("/Users/melo/doc-Dgf/zsxq_md")
+OUTPUT_DIR = Path("/Users/melo/src-skills/src-zsxq/zsxq-quant/dgf/dgf.html")
 CST = timezone(timedelta(hours=8))
 # 重点关注作者：其发言、回答与评论在输出中单独标记
 FOCUS_OWNER = "三线文案大锅饭"
@@ -109,32 +110,30 @@ def fetch_topics(token: str, start_date: str, end_date: str) -> list[dict]:
         if end_time:
             url += f"&end_time={urllib.parse.quote(end_time, safe='')}"
 
-        req = urllib.request.Request(url, headers=headers)
-        # 翻页重试：API 偶尔返回内部错误，最多重试 3 次
+        # 翻页偶发内部错误时，保持游标不变重试同一页。
+        max_retries = 6
         data = None
-        for retry in range(3):
+        for retry in range(max_retries):
             try:
+                req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 if data.get("succeeded"):
                     break
-                # API 返回业务错误
                 err_msg = data.get("error", "未知错误")
                 if "1059" in str(data.get("error_code", "")):
-                    print(f"  API 限流，等待 10 秒后重试 ({retry+1}/3)...", file=sys.stderr)
-                    import time; time.sleep(10)
-                    continue
-                print(f"API 请求失败: {err_msg}，等待 5 秒后重试 ({retry+1}/3)...", file=sys.stderr)
-                import time; time.sleep(5)
+                    print(f"  API 限流，等待 10 秒后重试 ({retry+1}/{max_retries})...", file=sys.stderr)
+                else:
+                    print(f"API 请求失败: {err_msg}，等待 10 秒后重试 ({retry+1}/{max_retries})...", file=sys.stderr)
             except urllib.error.HTTPError as e:
-                print(f"  HTTP {e.code} 错误，等待 5 秒后重试 ({retry+1}/3)...", file=sys.stderr)
-                import time; time.sleep(5)
+                print(f"  HTTP {e.code} 错误，等待 10 秒后重试 ({retry+1}/{max_retries})...", file=sys.stderr)
             except Exception as e:
-                print(f"  请求异常: {e}，等待 5 秒后重试 ({retry+1}/3)...", file=sys.stderr)
-                import time; time.sleep(5)
+                print(f"  请求异常: {e}，等待 10 秒后重试 ({retry+1}/{max_retries})...", file=sys.stderr)
+            if retry + 1 < max_retries:
+                time.sleep(10)
 
         if data is None or not data.get("succeeded"):
-            raise RuntimeError(f"翻页重试 3 次仍失败，已获取 {len(all_topics)} 条帖子；取消导出")
+            raise RuntimeError(f"翻页重试 {max_retries} 次仍失败，已获取 {len(all_topics)} 条帖子；取消导出")
 
         topics = data["resp_data"].get("topics", [])
         if not topics:
@@ -174,7 +173,6 @@ def fetch_topics(token: str, start_date: str, end_date: str) -> list[dict]:
         if not end_time:
             break
 
-        import time
         time.sleep(1)
 
     return all_topics
@@ -387,21 +385,22 @@ def fetch_comments(token: str, topic_id: str) -> list[dict]:
 
         req = urllib.request.Request(url, headers=headers)
         data = None
-        for retry in range(3):
+        for retry in range(6):
             try:
+                req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 if data.get("succeeded"):
                     break
                 if "1059" in str(data.get("error_code", "")):
-                    print(f"  评论接口限流(topic {topic_id})，等待 10 秒后重试 ({retry+1}/3)...", file=sys.stderr)
+                    print(f"  评论接口限流(topic {topic_id})，等待 10 秒后重试 ({retry+1}/6)...", file=sys.stderr)
                     import time; time.sleep(10)
                     continue
-                print(f"  评论接口失败(topic {topic_id}): {data.get('error')}，重试 ({retry+1}/3)...", file=sys.stderr)
-                import time; time.sleep(5)
+                print(f"  评论接口失败(topic {topic_id}): {data.get('error')}，重试 ({retry+1}/6)...", file=sys.stderr)
+                import time; time.sleep(10)
             except Exception as e:
-                print(f"  评论请求异常(topic {topic_id}): {e}，重试 ({retry+1}/3)...", file=sys.stderr)
-                import time; time.sleep(5)
+                print(f"  评论请求异常(topic {topic_id}): {e}，重试 ({retry+1}/6)...", file=sys.stderr)
+                import time; time.sleep(10)
 
         if data is None or not data.get("succeeded"):
             raise RuntimeError(f"评论接口连续重试失败 (topic {topic_id})，未生成不完整导出")
@@ -519,7 +518,7 @@ def fetch_article(article: dict, token: str) -> str:
     return "\n\n".join(sections)
 
 
-def format_topic(topic: dict, token: str | None = None) -> dict | None:
+def format_topic(topic: dict, token: str | None = None, timings: dict[str, float] | None = None) -> dict | None:
     """将单个 topic 格式化为输出格式；提供 token 时抓取完整评论"""
     ttype = topic.get("type", "")
     talk = topic.get("talk", {})
@@ -572,7 +571,10 @@ def format_topic(topic: dict, token: str | None = None) -> dict | None:
         if talk.get("article"):
             if token is None:
                 raise RuntimeError("站内长文需要认证 token 才能导出全文")
+            article_started = time.perf_counter()
             full_text += "\n\n" + fetch_article(talk["article"], token)
+            if timings is not None:
+                timings["站内长文及附图"] += time.perf_counter() - article_started
 
     # 提取标题；提问帖只基于问题正文，避免把“某某提问”署名当作标题
     title_source = q_text if ttype == "q&a" else full_text
@@ -583,17 +585,25 @@ def format_topic(topic: dict, token: str | None = None) -> dict | None:
         comments = extract_comments(topic)
         focus_comment_count = 0
     else:
+        comment_started = time.perf_counter()
         comments_full = fetch_comments(token, topic_id)
         comments = render_comments(comments_full)
+        if timings is not None:
+            timings["评论请求及展开"] += time.perf_counter() - comment_started
         # 只统计作者本人；普通用户“回复 三线文案大锅饭”不计入重点评论。
         focus_comment_count = sum(
             line.lstrip("　").startswith(f"**{FOCUS_OWNER}") for line in comments
         )
-        import time
+        sleep_started = time.perf_counter()
         time.sleep(COMMENT_SLEEP)
+        if timings is not None:
+            timings["帖间限流等待"] += time.perf_counter() - sleep_started
 
     # 对图片执行 OCR
+    ocr_started = time.perf_counter()
     ocr_text = ocr_topic_images(topic)
+    if timings is not None:
+        timings["帖子附图 OCR"] += time.perf_counter() - ocr_started
 
     return {
         "topic_id": topic_id,
@@ -717,6 +727,9 @@ def main():
     parser.add_argument("--min-score", type=float, default=None, help="最低能量评分过滤阈值（默认不过滤）")
     args = parser.parse_args()
 
+    if not OUTPUT_DIR.is_symlink() or not OUTPUT_DIR.is_dir():
+        parser.error(f"输出软连接 dgf.html 不存在或目标目录不可用：{OUTPUT_DIR}")
+
     # 解析 token：优先使用命令行参数，否则从 .env 文件读取
     token = args.token
     if not token:
@@ -751,8 +764,12 @@ def main():
     else:
         print(f"模式：过滤评分 >= {min_score}")
 
+    timings = {name: 0.0 for name in ("API 分页", "评论请求及展开", "帖间限流等待", "站内长文及附图", "帖子附图 OCR", "帖子格式化及审计", "Markdown 生成及写入")}
+    stage_started = time.perf_counter()
     # 获取帖子
     topics = fetch_topics(token, start_date, end_date)
+    timings["API 分页"] = time.perf_counter() - stage_started
+    stage_started = time.perf_counter()
     print(f"API 返回 {len(topics)} 条帖子")
 
     # 格式化：星主帖子与用户提问分别保存
@@ -766,7 +783,7 @@ def main():
             filtered_count += 1
             continue
 
-        post = format_topic(topic, token)
+        post = format_topic(topic, token, timings)
         if post is None:
             continue
 
@@ -799,6 +816,8 @@ def main():
     kept = all_posts + qa_posts
     focus_total = sum(p["focus_comment_count"] for p in kept)
     print(f"评论抓取：{sum(len(p['comments']) for p in kept)} 条（其中 {FOCUS_OWNER} 重点评论 {focus_total} 条）")
+    timings["帖子格式化及审计"] = time.perf_counter() - stage_started - sum(timings[name] for name in ("评论请求及展开", "帖间限流等待", "站内长文及附图", "帖子附图 OCR"))
+    stage_started = time.perf_counter()
 
     # 生成 Markdown
     md = generate_markdown(
@@ -814,8 +833,8 @@ def main():
     # 写入文件
     mmdd = now.strftime("%m%d")
     output_path = OUTPUT_DIR / f"{mmdd}_大锅饭_raw_{start_date}_{end_date}.md"
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     output_path.write_text(md, encoding="utf-8")
+    timings["Markdown 生成及写入"] = time.perf_counter() - stage_started
 
     print(f"\n导出完成！")
     print(f"文件路径：{output_path}")
@@ -824,6 +843,7 @@ def main():
     if not no_filter:
         print(f"评分过滤：{filtered_count} 篇星主帖子（评分<{min_score}或无评分）")
     print(f"日期范围：{start_date} ~ {end_date}")
+    print("阶段耗时（墙钟秒）：" + "；".join(f"{name} {elapsed:.3f}" for name, elapsed in timings.items()))
     print(f"\n可使用 zsxq-analyse skill 对 raw 文件进行浓缩总结")
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the short-term three-part markdown report to standalone HTML.
+"""Render the short-term Markdown report to standalone HTML.
 
 Usage:
     python3 render_report.py <input.md> <output.html>
@@ -13,14 +13,22 @@ import os
 import re
 import sys
 import tempfile
-from datetime import datetime
+from urllib.parse import quote
 
 
 def inline(text: str) -> str:
     text = html.escape(text, quote=False)
     text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
-    text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
-    return text
+
+    def code(match: re.Match[str]) -> str:
+        value = html.unescape(match.group(1))
+        label = f"<code>{match.group(1)}</code>"
+        if value.startswith("/Users/melo/doc-Dgf/") and value.endswith(".html"):
+            href = html.escape("file://" + quote(value, safe="/"), quote=True)
+            return f'<a href="{href}" target="_blank" rel="noopener noreferrer">{label}</a>'
+        return label
+
+    return re.sub(r"`([^`]+)`", code, text)
 
 
 def render(md: str) -> str:
@@ -112,7 +120,6 @@ code{background:var(--card);border:1px solid var(--border);border-radius:4px;pad
 pre{background:var(--card);border:1px solid var(--border);border-radius:6px;padding:12px;overflow:auto}
 ul{padding-left:22px}li{margin:3px 0}
 hr{border:0;border-top:1px solid var(--border);margin:20px 0}
-.meta{color:var(--muted);font-size:12px;text-align:right;margin-top:24px}
 """
 
 
@@ -121,12 +128,11 @@ def main() -> None:
         sys.exit("usage: render_report.py <input.md> <output.html>")
     src, dst = sys.argv[1], sys.argv[2]
     md = open(src, encoding="utf-8").read()
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     doc = ("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
            "<title>短线情绪与持仓报告</title><style>" + CSS + "</style></head><body><main>"
-           + render(md) + f'<p class="meta">rendered {stamp} · short-term render_report.py</p>'
-           "</main></body></html>")
+           + render(md)
+           + "</main></body></html>")
     d = os.path.dirname(os.path.abspath(dst))
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")

@@ -827,3 +827,108 @@ def test_legacy_board_snapshot_yields_partial_attribution():
         assert row["attribution_status"] == "partial_frozen_board_only"
         assert row["post_attribution"][0]["alignment"] == "方向相悖"
         assert "仅引用了预测时冻结的板块帖子" in plan.feedback_path(forecast, at(16, 15, 5)).read_text()
+
+def test_chat_fourth_source_freezes_artifacts_and_feedback_without_rereading(monkeypatch):
+    from rolling_forecast import PostSignal
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        duoyu, dgf, decisions, hold = setup_inputs(root)
+        chat = root / "1116_BruceGold_群聊.html"
+        chat.write_text("rendered chat")
+        subtitle = root / "1116_BruceGold_字幕汇总.html"
+        subtitle.write_text(duoyu.read_text())
+        raw, scores = root / "raw.json", root / "scores.json"
+        raw.write_text(json.dumps({"days": ["2026-11-13", "2026-11-14", "2026-11-15"]}))
+        scores.write_text("reviewed scores")
+        block = "2026-11-13:1234567890abcdef"
+        signals = {block: PostSignal(datetime(2026, 11, 13, 23, 59), -1,
+                                     "大盘整体", "未来两个交易日", "偏空", False)}
+        import rolling_forecast as rolling
+        actual_cards = rolling.source_cards
+        monkeypatch.setattr(plan, "source_cards", lambda source, path, **kwargs: signals if source == "brucechat" else actual_cards(source, path, **kwargs))
+        monkeypatch.setattr(rolling, "source_cards", plan.source_cards)
+        monkeypatch.setattr(plan, "chat_paths", lambda path: (raw, scores))
+        monkeypatch.setattr(plan, "chat_capture_time", lambda path: at(13, 15, 0))
+        decisions.write_text(json.dumps({"159583": {"action": "hold", "evidence": f"群聊 {block} 风险",
+            "post_refs": [{"source": "brucechat", "post_id": block}]}}))
+        history = {date(2026, 11, 13): (100., 0.), date(2026, 11, 16): (98., 0.)}
+        forecast = root / "1116_2026-11-16_0900_prediction.md"
+        with patch.object(plan, "next_session", return_value=date(2026, 11, 16)), patch.object(plan, "prices", return_value=history), patch.object(plan, "turnover_snapshot", return_value={"status": "unavailable"}):
+            frozen = plan.freeze(duoyu, dgf, decisions, hold, forecast, at(16), brucegold=subtitle, brucechat=chat)
+        assert set(frozen["source_html"]) == {"duoyu", "dgf", "brucegold", "brucechat"}
+        artifacts = frozen["source_html"]["brucechat"]["artifacts"]
+        assert set(artifacts) == {"html", "raw", "scores"}
+        for kind, path in (("html", chat), ("raw", raw), ("scores", scores)):
+            assert artifacts[kind]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        ref = frozen["decisions"]["159583"]["post_refs"][0]
+        assert ref["time_known"] is False and ref["post_time"] == "2026-11-13"
+        assert frozen["market_context"]["brucechat"]["broad_posts"][0]["time_known"] is False
+        chat.unlink()
+        raw.unlink()
+        scores.unlink()
+        with patch.object(plan, "prices", return_value=history), patch.object(plan, "TURNOVER_MODULE", root / "missing"):
+            feedback = plan.review(forecast, plan.feedback_path(forecast, at(16, 15, 5)), at(16, 15, 5))
+        assert feedback["individual"]["159583"]["post_attribution"][0]["alignment"] == "方向相符"
+        assert "布鲁斯群聊 2026-11-13 时间未标" in plan.feedback_path(forecast, at(16, 15, 5)).read_text()
+
+
+def test_chat_tamper_capture_and_preopen_artifact_gates(monkeypatch):
+    from rolling_forecast import PostSignal
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        duoyu, dgf, decisions, hold = setup_inputs(root)
+        chat = root / "1116_BruceGold_群聊.html"
+        chat.write_text("rendered chat")
+        raw, scores = root / "raw.json", root / "scores.json"
+        raw.write_text(json.dumps({"days": ["2026-11-13", "2026-11-14", "2026-11-15"]}))
+        scores.write_text("scores")
+        import rolling_forecast as rolling
+        real_cards = rolling.source_cards
+        signal = PostSignal(datetime(2026, 11, 13, 15), 1, "大盘整体", "未来两个交易日", "看多")
+        monkeypatch.setattr(plan, "source_cards", lambda source, path, **kwargs: {"block": signal} if source == "brucechat" else real_cards(source, path, **kwargs))
+        monkeypatch.setattr(rolling, "source_cards", plan.source_cards)
+        monkeypatch.setattr(plan, "chat_paths", lambda path: (raw, scores))
+        monkeypatch.setattr(plan, "chat_capture_time", lambda path: at(16, 9, 31))
+        output = root / "1116_2026-11-17_1000_prediction.md"
+        with patch.object(plan, "next_session", return_value=date(2026, 11, 17)):
+            with pytest.raises(ValueError, match="Chat capture"):
+                plan.freeze(duoyu, dgf, decisions, hold, output, at(16, 10), brucechat=chat)
+        monkeypatch.setattr(plan, "chat_capture_time", lambda path: at(16, 9, 0))
+        import os
+        for path in (duoyu, dgf, chat, raw, scores):
+            os.utime(path, (at(16, 8).timestamp(), at(16, 8).timestamp()))
+        with preserved_before_open(duoyu, dgf, chat, raw), patch.object(plan, "next_session", return_value=date(2026, 11, 17)):
+            with pytest.raises(ValueError, match="scores.json.*preserved before 09:30"):
+                plan.freeze(duoyu, dgf, decisions, hold, output, at(16, 10), brucechat=chat)
+        def reject_tamper(source, path, **kwargs):
+            if source == "brucechat":
+                raise ValueError("群聊 HTML 与原始记录及评分不一致")
+            return real_cards(source, path, **kwargs)
+        monkeypatch.setattr(plan, "source_cards", reject_tamper)
+        with patch.object(plan, "next_session", return_value=date(2026, 11, 16)):
+            with pytest.raises(ValueError, match="不一致"):
+                plan.freeze(duoyu, dgf, decisions, hold, root / "1116_2026-11-16_0900_prediction.md", at(16), brucechat=chat)
+
+
+def test_chat_board_citation_uses_reviewed_scope_without_blocking_other_refs(monkeypatch):
+    from rolling_forecast import PostSignal
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        duoyu, _, _, _ = setup_inputs(root)
+        chat = root / "chat.html"
+        chat.write_text("Chat content need not repeat reviewed board scope")
+        signal = PostSignal(datetime(2026, 11, 13, 14), -1, "光通信", "未来两个交易日", "风险")
+        import rolling_forecast as rolling
+        real_cards = rolling.source_cards
+        monkeypatch.setattr(plan, "source_cards", lambda source, path, **kwargs: {"block": signal} if source == "brucechat" else real_cards(source, path, **kwargs))
+        boards = {"schema_version": 1, "provider": "efinance/Eastmoney get_belong_board",
+                  "fetched_at": at(16, 8, 50).isoformat(), "stocks": {"601869": {"BK1136": "光通信模块"}}}
+        picks = {"601869": {"board_evidence": [{"source": "brucechat", "post_id": "block", "board_code": "BK1136",
+                                                   "scope": "光通信", "rationale": "核查业务敞口"}]}}
+        result = plan.board_citations(picks, boards, {"duoyu": duoyu, "brucechat": chat}, at(16))
+        assert result["601869"][0]["relevance"] == "related"
+        assert result["601869"][0]["post_stance"] == "光通信"
+        picks["601869"]["board_evidence"] = []
+        assert plan.board_citations(picks, boards, {"duoyu": duoyu, "brucechat": chat}, at(16)) == {"601869": []}
+        boards["stocks"] = {}
+        assert plan.board_citations(picks, boards, {"duoyu": duoyu, "brucechat": chat}, at(16)) == {"601869": []}

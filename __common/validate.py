@@ -36,7 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from __common import stance
 from __common.apply_stances import ARTICLE as STANCE_ARTICLE, TIMELINE, timeline_html
-from __common.filter import kept_ids, load as load_manifest, validate_manifest
+from __common.filter import kept_ids, scored_ids, notice_ids, load as load_manifest, validate_manifest
 
 TOPIC_HEADING = re.compile(r'^(## ⭐ .*?|### ❓ ⭐ .*?) \| ID `([1-9][0-9]*)`$', re.M)
 COMMENT_START = re.compile(r'^\u3000*(.+?)(?:\s\u56DE\u590D\s(.+?))?\uFF1A')
@@ -199,11 +199,15 @@ def validate(*, raw_path, draft_path, reviewed_path, final_path=None,
 
     if manifest_path is not None:
         manifest = load_manifest(Path(manifest_path))
-        manifest_errors, _counts = validate_manifest(manifest, ids)
+        manifest_errors, _counts = validate_manifest(manifest, ids, allow_unscored=category_ids == ['host-info', 'qa', 'notice'])
         errors.extend(manifest_errors)
         kept = kept_ids(manifest, ids) if not manifest_errors else []
+        unscored = notice_ids(manifest, ids) if not manifest_errors else set()
+        scored = scored_ids(manifest, ids) if not manifest_errors else []
     else:
         kept = ids
+        unscored = set()
+        scored = ids
 
     cards = html_cards(draft)
     card_ids = [c.group(1) for c in cards]
@@ -228,6 +232,11 @@ def validate(*, raw_path, draft_path, reviewed_path, final_path=None,
             errors.append(
                 f"帖子 {c.group(1)}：data-category {cat!r} 不在期望类别集合 {category_ids}")
         card_category[c.group(1)] = cat
+        expected_notice = c.group(1) in unscored
+        if ('data-unscored="1"' in opening) != expected_notice or (cat == 'notice') != expected_notice:
+            errors.append(f"帖子 {c.group(1)}：不计分标记或 notice 类别与 manifest 不一致")
+        if expected_notice and 'background:#e8e8e6' not in opening:
+            errors.append(f"帖子 {c.group(1)}：notice 卡片缺少灰色背景")
         counts[cat] += 1
         ts = datetime.min
         ts_m = TS_ATTR.search(opening)
@@ -252,7 +261,7 @@ def validate(*, raw_path, draft_path, reviewed_path, final_path=None,
             post = raw_by_id_cls.get(c.group(1))
             if post is None:
                 continue
-            expected = classify(post)
+            expected = 'notice' if c.group(1) in unscored else classify(post)
             actual = card_category.get(c.group(1))
             if actual != expected:
                 errors.append(
@@ -293,22 +302,29 @@ def validate(*, raw_path, draft_path, reviewed_path, final_path=None,
     reviewed = None
     try:
         records = stance.load_json(Path(reviewed_path))
-        if kept:
-            reviewed = stance.validate(records, kept)
-        elif records:
-            errors.append("kept 帖为空但 reviewed JSON 非空")
+        if not scored and unscored and kept:
+            if records:
+                raise ValueError("不计分公告不得有 reviewed 记录")
+            reviewed = {}
+        else:
+            reviewed = stance.validate(records, scored)
     except ValueError as exc:
         errors.append(f"reviewed JSON 校验失败：{exc}")
 
     if final_path is not None:
         final = Path(final_path).read_text(encoding='utf-8')
         final_ids = [c.group(1) for c in html_cards(final)]
+        for c in html_cards(final):
+            opening = c.group(0).split('>', 1)[0]
+            if ('data-unscored="1"' in opening) != (c.group(1) in unscored) or ('data-category="notice"' in opening) != (c.group(1) in unscored):
+                errors.append(f"final 帖子 {c.group(1)}：不计分标记或类别与 manifest 不一致")
         if Counter(final_ids) != Counter(card_ids):
             errors.append("final html 卡片 ID 集合与 draft 不一致")
         for c in html_cards(final):
             n = len(re.findall(r'class="market-stance"[^>]*data-source="analysis"', c.group(2)))
-            if n != 1:
-                errors.append(f"final 帖子 {c.group(1)}：market-stance(data-source=analysis) 出现 {n} 次，应为 1")
+            expected_count = 0 if c.group(1) in unscored else 1
+            if n != expected_count:
+                errors.append(f"final 帖子 {c.group(1)}：market-stance(data-source=analysis) 出现 {n} 次，应为 {expected_count}")
         timelines = TIMELINE.findall(final)
         if reviewed is not None:
             expected = timeline_html(list(STANCE_ARTICLE.finditer(draft)), reviewed)
